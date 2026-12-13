@@ -1,0 +1,70 @@
+// Run against the local dev build. Distances are in metres.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+
+(async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_PATH,
+    args: ['--enable-unsafe-swiftshader']
+  });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto('http://localhost:8765/dev/index.html');
+    await page.waitForFunction(() => window.__tt?.stage.demo && window.__tt.stage.L.hand);
+    for (const hand of ['R', 'L']) {
+      await page.selectOption('#handSel', hand, { force: true });
+      if (hand === 'L') await page.setViewportSize({ width: 390, height: 844 });
+      const result = await page.evaluate(() => {
+        const { stage, openLesson, LESSONS } = window.__tt;
+        const issues = [], distances = [];
+        let contacts = 0, maxGap = 0;
+        for (const lesson of LESSONS) {
+          openLesson(lesson.id);
+          for (let i = -1; i < lesson.items.length; i++) {
+            if (i >= 0) document.querySelectorAll('#tab-lesson [data-item]')[i + 1].click();
+            stage.playing = false;
+            const { shots, events, samples } = stage.demo;
+            shots.forEach((shot, k) => {
+              const tag = lesson.id + '/' + i + ' ' + shot.stroke;
+              if (!shot._tc) return issues.push(tag + ' missing contact');
+              contacts++;
+              stage.apply(shot._tc);
+              const player = shot.by === 'learner' ? stage.L : stage.O;
+              const gap = player.world('racketCenter').addScaledVector(player.hitNormal(), 0.026).distanceTo(shot._ball);
+              if (!(gap < 0.01)) issues.push(tag + ' contact gap ' + gap);
+              maxGap = Math.max(maxGap, gap);
+              const hits = events.filter(e => e.k === k);
+              if (shot.stroke.startsWith('serve') && hits[0]?.type === 'table' && hits[0].side === shot.by) hits.shift();
+              const first = hits[0];
+              if (shot.outcome === 'net') {
+                if (first?.type !== 'net') issues.push(tag + ' missed net');
+              } else if (['wide', 'long'].includes(shot.outcome)) {
+                if (first?.type !== 'floor') issues.push(tag + ' should go out');
+              } else if (!shot.outcome || shot.outcome === 'good') {
+                if (first?.type !== 'table' || first.side === shot.by) return issues.push(tag + ' missed table');
+                const distance = first.p.distanceTo(shot._target);
+                if (!(distance < 0.01)) issues.push(tag + ' target error ' + distance);
+                distances.push(distance);
+              }
+            });
+            for (const event of events) {
+              if (!samples.some(s => s.t === event.t && s.p.distanceTo(event.p) < 1e-8))
+                issues.push(lesson.id + ' missing impact sample');
+            }
+          }
+        }
+        return { contacts, maxGap, issues, landings: distances.length,
+          meanError: distances.reduce((a, b) => a + b, 0) / distances.length,
+          maxError: Math.max(...distances) };
+      });
+      console.log(hand, result);
+      assert.ok(result.contacts > 0 && result.landings > 0);
+      assert.deepEqual(result.issues, []);
+    }
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+})();
