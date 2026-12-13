@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto('http://localhost:8765/dev/index.html');
-    await page.waitForFunction(() => window.__tt?.stage.demo && window.__tt.stage.L.hand);
+    await page.waitForFunction(() => window.__tt?.stage.demo && window.__tt.stage.L.meshHand);
     for (const hand of ['R', 'L']) {
       await page.selectOption('#handSel', hand, { force: true });
       if (hand === 'L') await page.setViewportSize({ width: 390, height: 844 });
@@ -26,6 +26,19 @@ const assert = require('node:assert/strict');
             if (i >= 0) document.querySelectorAll('#tab-lesson [data-item]')[i + 1].click();
             stage.playing = false;
             const { shots, events, samples } = stage.demo;
+            if (lesson.id === 'serve-no-spin' && i === -1) {
+              const player = stage.L;
+              stage.apply(stage.demo.tMain);
+              const angle = Math.asin(player.hitNormal().y) * 180 / Math.PI;
+              if (!(Math.abs(angle - 22) < 0.1)) issues.push('incorrect no-spin serve angle');
+              const arm = player.J.elbow.clone().sub(player.J.wrist);
+              const fore = player.foreLocal.clone().applyQuaternion(player.hand.quaternion)
+                .applyQuaternion(player.racket.quaternion);
+              if (!(arm.angleTo(fore) < Math.PI / 4)) issues.push('folded serving wrist');
+              const thumb = player.racket.worldToLocal(player.world('thumb'));
+              const index = player.racket.worldToLocal(player.world('index'));
+              if (!(thumb.z > 0 && index.z < 0)) issues.push('incorrect finger placement');
+            }
             shots.forEach((shot, k) => {
               const tag = lesson.id + '/' + i + ' ' + shot.stroke;
               if (!shot._tc) return issues.push(tag + ' missing contact');
