@@ -191,12 +191,25 @@ function catmull(a, b, c, d, u) {
   return V().addScaledVector(a, -0.5 * u3 + u2 - 0.5 * u).addScaledVector(b, 1.5 * u3 - 2.5 * u2 + 1)
     .addScaledVector(c, -1.5 * u3 + 2 * u2 + 0.5 * u).addScaledVector(d, 0.5 * u3 - 0.5 * u2);
 }
+// Aim the handle toward a relaxed elbow outside the torso. Interpolate
+// the angle between keys: projecting every frame can flip the grip when
+// the face normal passes through the elbow during a fast stroke.
+function handleAngle(key) {
+  const { rot, crouch, lean } = key.body;
+  const hint = V(0.34 + 0.06 * rot, 1.25 - 0.55 * crouch, 0.18 * rot - 0.24 * lean);
+  const d = hint.sub(key.p).applyQuaternion(key.q.clone().invert());
+  return Math.atan2(d.y, d.x);
+}
+function mixAngle(a, b, u) {
+  return a + Math.atan2(Math.sin(b - a), Math.cos(b - a)) * u;
+}
 function sampleInst(inst, tau) {
   const K = inst.keys; tau = clamp(tau, 0, inst.dur);
   let i = 0; while (i < K.length - 2 && tau > K[i + 1].t) i++;
   const k1 = K[i], k2 = K[i + 1] || k1, k0 = K[i - 1] || k1, k3 = K[i + 2] || k2;
   const u = k2.t > k1.t ? clamp((tau - k1.t) / (k2.t - k1.t), 0, 1) : 0, us = smooth(u);
   const pose = {
+    handleAngle: mixAngle(handleAngle(k1), handleAngle(k2), us),
     p: catmull(k0.p, k1.p, k2.p, k3.p, u), q: k1.q.clone().slerp(k2.q, us),
     body: { rot: k1.body.rot + (k2.body.rot - k1.body.rot) * us, crouch: k1.body.crouch + (k2.body.crouch - k1.body.crouch) * us, lean: k1.body.lean + (k2.body.lean - k1.body.lean) * us },
     free: catmull(k0.free, k1.free, k2.free, k3.free, u), bh: us < 0.5 ? k1.bh : k2.bh };
@@ -208,7 +221,7 @@ function sampleInst(inst, tau) {
   return pose;
 }
 function blendPose(a, b, u) {
-  return { p: a.p.clone().lerp(b.p, u), q: a.q.clone().slerp(b.q, u), free: a.free.clone().lerp(b.free, u), bh: u < 0.5 ? a.bh : b.bh, holding: u < 0.5 ? a.holding : b.holding,
+  return { handleAngle: mixAngle(a.handleAngle, b.handleAngle, u), p: a.p.clone().lerp(b.p, u), q: a.q.clone().slerp(b.q, u), free: a.free.clone().lerp(b.free, u), bh: u < 0.5 ? a.bh : b.bh, holding: u < 0.5 ? a.holding : b.holding,
     body: { rot: a.body.rot + (b.body.rot - a.body.rot) * u, crouch: a.body.crouch + (b.body.crouch - a.body.crouch) * u, lean: a.body.lean + (b.body.lean - a.body.lean) * u } };
 }
 function poseAt(entries, t) {
@@ -251,6 +264,58 @@ function ik(S, W, a, b, pole) {
 function stdMat(c, o = {}) { return new THREE.MeshStandardMaterial({ color: c, roughness: 0.62, metalness: 0, ...o }); }
 
 // ---------- player ----------
+// A grip stays fixed relative to the racket. Bake the posed skin once so
+// normals follow the curled surface, including across the model's UV seams.
+function gripSurface(mesh, wrist, fore) {
+  const vertices = [], ids = new Map(), remap = [];
+  for (let i = 0; i < mesh.geometry.attributes.position.count; i++) {
+    const p = mesh.getVertexPosition(i, V()).applyMatrix4(mesh.matrixWorld);
+    const key = p.toArray().map(x => Math.round(x * 1e6)).join(',');
+    if (!ids.has(key)) {
+      ids.set(key, vertices.length);
+      // Taper the open sleeve of the hand scan into the wrist joint.
+      const offset = p.clone().sub(wrist);
+      const blend = smooth((offset.dot(fore) + 0.03) / 0.045);
+      if (blend) p.lerp(offset.clampLength(0, 0.021).add(wrist), blend);
+      vertices.push(p);
+    }
+    remap.push(ids.get(key));
+  }
+  const indices = Array.from(mesh.geometry.index.array, i => remap[i]);
+  const neighbors = vertices.map(() => new Set());
+  const edges = new Map(), faces = [];
+  // One Loop subdivision pass rounds knuckles without a per-frame skinning cost.
+  function edge(a, b, opposite) {
+    const key = Math.min(a, b) * vertices.length + Math.max(a, b);
+    if (!edges.has(key)) {
+      neighbors[a].add(b); neighbors[b].add(a);
+      edges.set(key, { id: vertices.length + edges.size, a, b, opposite });
+    } else edges.get(key).other = opposite;
+    return edges.get(key).id;
+  }
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i], b = indices[i + 1], c = indices[i + 2];
+    const ab = edge(a, b, c), bc = edge(b, c, a), ca = edge(c, a, b);
+    faces.push(a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca);
+  }
+  const points = vertices.map((p, i) => {
+    const adjacent = neighbors[i], n = adjacent.size;
+    const beta = n === 3 ? 3 / 16 : 3 / (8 * n);
+    const result = p.clone().multiplyScalar(1 - n * beta);
+    for (const j of adjacent) result.addScaledVector(vertices[j], beta);
+    return result;
+  });
+  for (const { a, b, opposite, other } of edges.values()) {
+    const p = vertices[a].clone().lerp(vertices[b], 0.5);
+    if (other !== undefined) p.multiplyScalar(0.75).addScaledVector(vertices[opposite], 0.125).addScaledVector(vertices[other], 0.125);
+    points.push(p);
+  }
+  const geometry = new THREE.BufferGeometry().setFromPoints(points);
+  geometry.setIndex(faces);
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
 class Player {
   constructor(scene, { shirt = 0x2f81f7, ghost = false } = {}) {
     this.ghost = ghost; this.root = new THREE.Group(); scene.add(this.root);
@@ -287,6 +352,9 @@ class Player {
     this.arm = new THREE.Group(); R.add(this.arm);
     this.uaR = cyl(0.046, 0.039, this.M.skin, this.arm); this.faR = cyl(0.041, 0.027, this.M.skin, this.arm); this.slR = cyl(0.057, 0.051, this.M.sleeve, this.arm);
     this.shRj = sph(0.058, this.M.sleeve, this.arm); this.elRj = sph(0.04, this.M.skin, this.arm); this.wrRj = sph(0.027, this.M.skin, this.arm);
+    const band = [[0.025,-0.026],[0.033,-0.025],[0.035,-0.021],[0.034,0.019],
+      [0.032,0.023],[0.025,0.024]].map(([r,y]) => new THREE.Vector2(r,y));
+    this.wristband = add(new THREE.Mesh(new THREE.LatheGeometry(band, 32), this.M.shirt), this.arm);
     this.uaL = cyl(0.046, 0.039, this.M.skin); this.faL = cyl(0.041, 0.029, this.M.skin); this.slL = cyl(0.057, 0.051, this.M.sleeve);
     this.shLj = sph(0.058, this.M.sleeve); this.elLj = sph(0.04, this.M.skin);
     this.freeHand = new THREE.Group(); this.body.add(this.freeHand);
@@ -352,7 +420,11 @@ class Player {
     const useMesh = !!(HAND_ASSET && !this.ghost);
     if (this.gripId === id && this.meshHand === useMesh) return;
     this.gripId = id; this.highlight = highlight; this.meshHand = useMesh;
-    while (this.hand.children.length > 1) { const c = this.hand.children.pop(); c.geometry?.dispose(); }
+    while (this.hand.children.length > 1) {
+      const child = this.hand.children.at(-1);
+      this.hand.remove(child);
+      child.geometry?.dispose();
+    }
     const g = GRIPS[id] || GRIPS.shakeNeutral;
     this.hand.rotation.set(0, (g.rotY || 0) * D2R, 0);
     if (useMesh) { this.buildMeshHand(g); return; }
@@ -439,10 +511,21 @@ class Player {
     }
     model.updateMatrixWorld(true);
     model.position.copy(Wt).sub(Wm.clone().multiplyScalar(s).applyQuaternion(Rq)); model.quaternion.copy(Rq); model.scale.setScalar(s);
-    this.hand.add(model);
-    this.tips = { thumb: B['thumb-tip'], index: B['index-finger-tip'], middle: B['middle-finger-tip'] };
+    model.updateMatrixWorld(true);
+    model.traverse(o => {
+      if (!o.isSkinnedMesh) return;
+      const surface = new THREE.Mesh(gripSurface(o, Wt, V(...g.fore).normalize()), this.M.skinHand);
+      surface.castShadow = surface.receiveShadow = true;
+      this.hand.add(surface);
+    });
+    for (const finger of ['thumb', 'index', 'middle']) {
+      const anchor = new THREE.Object3D();
+      anchor.position.set(...g.f[finger][3]);
+      this.hand.add(anchor);
+      this.tips[finger] = anchor;
+    }
     this.wristObj.position.copy(Wt);
-    this.foreLocal = V().subVectors(Wt, Mt).normalize();
+    this.foreLocal = V(...g.fore).normalize();
     const kn = ['index', 'middle', 'ring', 'pinky'].map(n => V(...g.f[n][0]));
     this.palmCenter = kn.reduce((a, b) => a.add(b), V()).multiplyScalar(0.25).add(Wt).multiplyScalar(0.5);
   }
@@ -466,7 +549,14 @@ class Player {
     if (P.look) { const d = V().subVectors(P.look, headP); hy = clamp(Math.atan2(d.x, -d.z), -1.1, 1.1); hp = clamp(Math.atan2(d.y, Math.hypot(d.x, d.z)), -0.7, 0.35); }
     this.headG.position.copy(headP); this.headG.quaternion.copy(Qn().setFromAxisAngle(UP, -hy).multiply(Qn().setFromAxisAngle(V(1, 0, 0), hp)));
     // racket + playing arm
-    this.racket.position.copy(P.p); this.racket.quaternion.copy(P.q); this.racket.updateMatrix(); this.hand.updateMatrix(); this.wristObj.updateMatrix();
+    this.racket.position.copy(P.p);
+    this.racket.quaternion.copy(P.q);
+    this.hand.updateMatrix(); this.wristObj.updateMatrix();
+    // Only roll around the blade normal, retaining the lesson face angle.
+    const grip = this.wristObj.position.clone().applyMatrix4(this.hand.matrix);
+    grip.addScaledVector(this.foreLocal.clone().applyQuaternion(this.hand.quaternion), 0.25);
+    this.racket.rotateZ(P.handleAngle - Math.atan2(grip.y, grip.x));
+    this.racket.updateMatrix();
     const handM = new THREE.Matrix4().multiplyMatrices(this.racket.matrix, this.hand.matrix);
     let wrist = this.wristObj.position.clone().applyMatrix4(handM);
     const reach = 0.585; let dsw = V().subVectors(wrist, shR), L = dsw.length();
@@ -477,6 +567,8 @@ class Player {
     const elbow = ik(shR, wrist, 0.31, 0.28, guess);
     setSeg(this.uaR, shR, elbow); setSeg(this.faR, elbow, wrist); setSeg(this.slR, shR, shR.clone().lerp(elbow, 0.5));
     this.shRj.position.copy(shR); this.elRj.position.copy(elbow); this.wrRj.position.copy(wrist);
+    this.wristband.position.copy(wrist).lerp(elbow, 0.045);
+    this.wristband.quaternion.copy(this.faR.quaternion);
     // free arm
     const free = P.free.clone();
     const elbowL = ik(shL, free, 0.30, 0.27, shL.clone().add(V(-0.3, -0.8, 0.45)));
