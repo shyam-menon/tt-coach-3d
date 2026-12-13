@@ -227,12 +227,12 @@ const READY_B = B(0, 0.12, 0.18);
 
 const STROKES = {
   ready: { name: 'Ready position', static: true, keys: [
-    K(0, [0.1, 1.0, -0.42], N(-35, 5), [0.25, 0.75, -0.55], { body: B(0, 0.12, 0.2) }),
-    K(1, [0.1, 1.01, -0.42], N(-35, 5), [0.25, 0.75, -0.55], { body: B(0, 0.14, 0.21) }),
-    K(2, [0.1, 1.0, -0.42], N(-35, 5), [0.25, 0.75, -0.55], { body: B(0, 0.12, 0.2) })] },
+    K(0, [0.13, 1.0, -0.54], N(-112, 5), [0.25, 0.75, -0.55], { body: B(0, 0.12, 0.2) }),
+    K(1, [0.13, 1.01, -0.54], N(-112, 5), [0.25, 0.75, -0.55], { body: B(0, 0.14, 0.21) }),
+    K(2, [0.13, 1.0, -0.54], N(-112, 5), [0.25, 0.75, -0.55], { body: B(0, 0.12, 0.2) })] },
   gripShow: { name: 'Grip close-up', static: true, keys: [
-    K(0, [0.2, 1.12, -0.5], N(-55, 15), [0.2, 0.65, -0.75], { body: B(0, 0.05, 0.08) }),
-    K(3, [0.2, 1.12, -0.5], N(-55, 15), [0.2, 0.65, -0.75], { body: B(0, 0.05, 0.08) })] },
+    K(0, [0.165, 1.12, -0.55], N(-105, 15), [0.2, 0.65, -0.75], { body: B(0, 0.05, 0.08) }),
+    K(3, [0.165, 1.12, -0.55], N(-105, 15), [0.2, 0.65, -0.75], { body: B(0, 0.05, 0.08) })] },
 
   fhDrive: { name: 'Forehand drive', c: 2, timing: 'peak', speed: 7, spin: 'topspin', to: 'longBH', feed: 'feedTopspin', feedTo: 'longFH', keys: [
     kr(0, FH_R, { body: READY_B }),
@@ -980,9 +980,11 @@ function catmull(a, b, c, d, u) {
 // Aim the handle toward a relaxed elbow outside the torso. Interpolate
 // the angle between keys: projecting every frame can flip the grip when
 // the face normal passes through the elbow during a fast stroke.
-function handleAngle(key) {
+function handleAngle(key, resting) {
   const { rot, crouch, lean } = key.body;
-  const hint = V(0.34 + 0.06 * rot, 1.25 - 0.55 * crouch, 0.18 * rot - 0.24 * lean);
+  const hint = resting
+    ? V(0.29, 1.11 - 0.55 * crouch, -0.24 * lean - 0.08)
+    : V(0.34 + 0.06 * rot, 1.25 - 0.55 * crouch, 0.18 * rot - 0.24 * lean);
   const d = hint.sub(key.p).applyQuaternion(key.q.clone().invert());
   return Math.atan2(d.y, d.x);
 }
@@ -995,7 +997,7 @@ function sampleInst(inst, tau) {
   const k1 = K[i], k2 = K[i + 1] || k1, k0 = K[i - 1] || k1, k3 = K[i + 2] || k2;
   const u = k2.t > k1.t ? clamp((tau - k1.t) / (k2.t - k1.t), 0, 1) : 0, us = smooth(u);
   const pose = {
-    handleAngle: mixAngle(handleAngle(k1), handleAngle(k2), us),
+    handleAngle: mixAngle(handleAngle(k1, inst.static), handleAngle(k2, inst.static), us),
     p: catmull(k0.p, k1.p, k2.p, k3.p, u), q: k1.q.clone().slerp(k2.q, us),
     body: { rot: k1.body.rot + (k2.body.rot - k1.body.rot) * us, crouch: k1.body.crouch + (k2.body.crouch - k1.body.crouch) * us, lean: k1.body.lean + (k2.body.lean - k1.body.lean) * us },
     free: catmull(k0.free, k1.free, k2.free, k3.free, u), bh: us < 0.5 ? k1.bh : k2.bh };
@@ -1348,9 +1350,20 @@ class Player {
     const reach = 0.585; let dsw = V().subVectors(wrist, shR), L = dsw.length();
     if (L > reach) { shR.addScaledVector(dsw, Math.min(0.09, L - reach) / L); this.shRj.position.copy(shR); dsw = V().subVectors(wrist, shR); L = dsw.length(); }
     if (L > reach) { const shift = dsw.multiplyScalar(1 - reach / L); this.racket.position.sub(shift); wrist.sub(shift); this.racket.updateMatrix(); }
-    const fq = Qn().setFromRotationMatrix(handM), fdir = this.foreLocal.clone().applyQuaternion(fq);
-    const guess = wrist.clone().addScaledVector(fdir, 0.28).add(V(0, -0.06, 0));
-    const elbow = ik(shR, wrist, 0.31, 0.28, guess);
+    let pole;
+    if (P.inst?.static) {
+      // In grip and ready demonstrations the elbow rests outside the ribs.
+      // Transport the bend direction with the reach, independent of finger
+      // placement or blade rotation. The whole rig is mirrored for lefties.
+      const reachAxis = wrist.clone().sub(shR).normalize();
+      const swing = Qn().setFromUnitVectors(V(0, 0, -1), reachAxis);
+      pole = V(0.58, -1, 0).applyQuaternion(swing).add(shR);
+    } else {
+      // During a stroke the elbow follows the moving forearm.
+      const fdir = this.foreLocal.clone().applyQuaternion(Qn().setFromRotationMatrix(handM));
+      pole = wrist.clone().addScaledVector(fdir, 0.28).add(V(0, -0.06, 0));
+    }
+    const elbow = ik(shR, wrist, 0.31, 0.28, pole);
     setSeg(this.uaR, shR, elbow); setSeg(this.faR, elbow, wrist); setSeg(this.slR, shR, shR.clone().lerp(elbow, 0.5));
     this.shRj.position.copy(shR); this.elRj.position.copy(elbow); this.wrRj.position.copy(wrist);
     this.wristband.position.copy(wrist).lerp(elbow, 0.045);

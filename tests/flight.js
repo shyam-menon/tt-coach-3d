@@ -16,7 +16,7 @@ const assert = require('node:assert/strict');
     for (const hand of ['R', 'L']) {
       await page.selectOption('#handSel', hand, { force: true });
       if (hand === 'L') await page.setViewportSize({ width: 390, height: 844 });
-      const result = await page.evaluate(() => {
+      const result = await page.evaluate(hand => {
         const { stage, openLesson, LESSONS } = window.__tt;
         const issues = [], distances = [];
         let contacts = 0, maxGap = 0;
@@ -26,6 +26,21 @@ const assert = require('node:assert/strict');
             if (i >= 0) document.querySelectorAll('#tab-lesson [data-item]')[i + 1].click();
             stage.playing = false;
             const { shots, events, samples } = stage.demo;
+            if (lesson.id.startsWith('grip-') || lesson.id === 'ready-stance') {
+              const player = stage.L;
+              for (const time of [0, 1, 2]) {
+                stage.apply(time);
+                const shoulder = player.world('shoulder'), elbow = player.world('elbow');
+                const outward = (elbow.x - shoulder.x) * (hand === 'R' ? 1 : -1);
+                const tag = lesson.id + '/' + i + ' at ' + time;
+                if (!(outward > 0 && shoulder.y - elbow.y > 0.20))
+                  issues.push(tag + ' playing elbow crossed or raised');
+                const fore = player.foreLocal.clone().applyQuaternion(player.hand.quaternion)
+                  .applyQuaternion(player.racket.quaternion);
+                const arm = player.J.elbow.clone().sub(player.J.wrist);
+                if (!(arm.angleTo(fore) < Math.PI / 4)) issues.push(tag + ' folded wrist');
+              }
+            }
             if (lesson.id === 'serve-no-spin' && i === -1) {
               const player = stage.L;
               stage.apply(stage.demo.tMain);
@@ -71,7 +86,7 @@ const assert = require('node:assert/strict');
         return { contacts, maxGap, issues, landings: distances.length,
           meanError: distances.reduce((a, b) => a + b, 0) / distances.length,
           maxError: Math.max(...distances) };
-      });
+      }, hand);
       console.log(hand, result);
       assert.ok(result.contacts > 0 && result.landings > 0);
       assert.deepEqual(result.issues, []);
