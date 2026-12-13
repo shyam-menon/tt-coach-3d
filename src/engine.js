@@ -13,10 +13,25 @@ let HAND_ASSET = null;
 const DEF_FREE = [-0.3, 0.98, -0.2];
 
 // ---------- ball physics ----------
+// Distances in metres, spin in rad/s. Use the same midpoint step for aiming
+// and replay. Limit lift at high spin ratios as the ball slows down.
+const STEP = 1 / 240, SPIN_LOSS = 0.12, NET_HALF = TBL.halfW + TBL.netH;
+function acceleration(out, v, w) {
+  const speed = v.length();
+  out.crossVectors(w, v);
+  const lift = Math.min(KM, 0.09 * speed * speed / Math.max(1e-12, out.length()));
+  out.multiplyScalar(lift).addScaledVector(v, -KD * speed);
+  out.y -= G;
+}
 function stepBall(s, dt) {
-  const v = s.v, sp = v.length();
-  const a = V(0, -G, 0).addScaledVector(v, -KD * sp).add(V().crossVectors(s.w, v).multiplyScalar(KM));
-  v.addScaledVector(a, dt); s.p.addScaledVector(v, dt);
+  const { p, v, w, a, mid } = s;
+  acceleration(a, v, w);
+  mid.copy(v).addScaledVector(a, dt / 2);
+  w.multiplyScalar(1 - SPIN_LOSS * dt / 2);
+  acceleration(a, mid, w);
+  p.addScaledVector(mid, dt);
+  v.addScaledVector(a, dt);
+  w.multiplyScalar(1 - SPIN_LOSS * dt / 2);
 }
 function bounce(s, e) {
   const vin = Math.abs(s.v.y);
@@ -28,37 +43,90 @@ function bounce(s, e) {
   s.v.add(dv);
   s.w.add(V().crossVectors(V(0, -BR, 0), dv).multiplyScalar(1.5 / (BR * BR)));
 }
-function simulate(p0, v0, w0, t0, { maxT = 2.6 } = {}) {
-  const s = { p: p0.clone(), v: v0.clone(), w: w0.clone() }; const q = Qn();
-  const out = [], ev = []; const dt = 1 / 480; let t = t0, n = 0, floor = 0, dead = false;
-  out.push({ t, p: s.p.clone(), q: q.clone(), w: s.w.clone() });
-  while (t < t0 + maxT) {
-    const py = s.p.y, pz = s.p.z;
-    stepBall(s, dt); t += dt;
-    const wl = s.w.length();
-    if (wl > 1e-6) q.premultiply(Qn().setFromAxisAngle(s.w.clone().divideScalar(wl), wl * dt));
-    if (py >= TOP && s.p.y < TOP && s.v.y < 0 && Math.abs(s.p.x) <= TBL.halfW && Math.abs(s.p.z) <= TBL.halfL) {
-      s.p.y = TOP; bounce(s, E_T);
-      if (s.v.y < 0.35) s.v.y = 0; else ev.push({ type: 'table', t, p: s.p.clone(), side: s.p.z > 0 ? 'learner' : 'opponent' });
+const overTable = (x, z) => Math.abs(x) <= TBL.halfW && Math.abs(z) <= TBL.halfL;
+
+// Aiming extends the table plane beyond the edges so a long trial still
+// supplies a range error. Playback respects the real bounds and net.
+function trace(p0, v0, w0, t0, maxT, aim = 0, orientation = Qn()) {
+  const p = p0.clone(), v = v0.clone(), w = w0.clone();
+  const s = { p, v, w, a: V(), mid: V() };
+  const prev = V(), vin = V(), win = V(), q = orientation.clone(), dq = Qn();
+  const samples = [], events = [];
+  let t = t0, b1 = null, netY = null, floors = 0, rolling = false, hitNet = false;
+  const record = () => samples.push({ t, p: p.clone(), q: q.clone(), w: w.clone() });
+  if (!aim) record();
+  while (t < t0 + maxT - 1e-10) {
+    let dt = Math.min(STEP, t0 + maxT - t);
+    prev.copy(p); vin.copy(v); win.copy(w);
+    if (rolling) {
+      v.multiplyScalar(Math.exp(-1.2 * dt));
+      p.addScaledVector(v, dt);
+      w.set(v.z / BR, w.y * Math.exp(-dt), -v.x / BR);
+      rolling = overTable(p.x, p.z);
+    } else stepBall(s, dt);
+
+    // Locate the first contact along this short segment, including the
+    // leading surface of the ball at the net. Restart at the impact time.
+    let f = 1, impact = null;
+    if (prev.y >= TOP && p.y < TOP) {
+      const u = (prev.y - TOP) / (prev.y - p.y);
+      if (aim || overTable(prev.x + u * (p.x - prev.x), prev.z + u * (p.z - prev.z))) {
+        f = u; impact = 'table';
+      }
+    } else if (p.y < BR && v.y < 0) {
+      f = (prev.y - BR) / (prev.y - p.y); impact = 'floor';
     }
-    if (s.v.y === 0 && Math.abs(s.p.x) <= TBL.halfW && Math.abs(s.p.z) <= TBL.halfL) { s.p.y = TOP; s.v.x *= 0.995; s.v.z *= 0.995; }
-    if (!dead && Math.sign(pz) !== Math.sign(s.p.z) && s.p.y < TBL.H + TBL.netH + BR && s.p.y > TBL.H - 0.01 && Math.abs(s.p.x) < 0.915) {
-      s.p.z = Math.sign(pz) * BR * 1.05; s.v.set(s.v.x * 0.2, Math.min(0, s.v.y) * 0.3, -s.v.z * 0.12); s.w.multiplyScalar(0.2);
-      ev.push({ type: 'net', t, p: s.p.clone() }); dead = true;
+    const side = Math.sign(prev.z);
+    if (!hitNet && Math.abs(prev.z) >= BR && side * p.z < BR) {
+      const u = (prev.z - side * BR) / (prev.z - p.z);
+      const y = prev.y + u * (p.y - prev.y);
+      if (u <= f && Math.abs(prev.x + u * (p.x - prev.x)) <= NET_HALF) {
+        netY ??= y;
+        if (!aim && y >= TBL.H - BR && y < TOP + TBL.netH) {
+          f = u; impact = 'net';
+        }
+      }
     }
-    if (s.p.y < BR && s.v.y < 0) { s.p.y = BR; bounce(s, E_F); floor++; ev.push({ type: 'floor', t, p: s.p.clone() }); if (floor >= 3) break; }
-    if (++n % 2 === 0) out.push({ t, p: s.p.clone(), q: q.clone(), w: s.w.clone() });
+    if (impact) {
+      p.lerp(prev, 1 - f); v.lerp(vin, 1 - f); w.lerp(win, 1 - f);
+      dt *= f;
+    }
+    t += dt;
+    if (!aim) {
+      const rate = win.length();
+      if (rate > 1e-6) q.premultiply(dq.setFromAxisAngle(win.divideScalar(rate), rate * dt));
+    }
+    if (impact === 'net') {
+      hitNet = true;
+      v.set(v.x * 0.2, Math.min(0, v.y) * 0.3, -v.z * 0.12);
+      w.multiplyScalar(0.2);
+    } else if (impact === 'table') {
+      p.y = TOP;
+      if (aim) {
+        if (b1) return { b1, b2: p, netY };
+        b1 = p.clone();
+        if (aim === 1) return { b1, netY };
+      }
+      bounce(s, E_T);
+      if (!aim && v.y < 0.15) { rolling = true; v.y = 0; }
+    } else if (impact === 'floor') {
+      if (aim) return { b1, b2: null, netY };
+      p.y = BR; bounce(s, E_F); floors++;
+    }
+    if (!aim) {
+      if (impact) events.push({ type: impact, t, p: p.clone(), side: p.z > 0 ? 'learner' : 'opponent' });
+      record();
+      if (floors >= 3) break;
+    }
   }
-  return { samples: out, events: ev };
+  return { samples, events, b1, b2: null, netY };
 }
-function landing(p0, v0, w0, bounces, net = false) {
-  const s = { p: p0.clone(), v: v0.clone(), w: w0.clone() }; const dt = 1 / 240; let c = 0;
-  for (let i = 0; i < 1500; i++) {
-    const py = s.p.y, pz = s.p.z; stepBall(s, dt);
-    if (net && Math.sign(pz) !== Math.sign(s.p.z) && s.p.y < TBL.H + TBL.netH + BR + 0.01) return 'net';
-    if (py >= TOP && s.p.y < TOP && s.v.y < 0) { c++; if (c >= bounces) return s.p.clone(); s.p.y = TOP; bounce(s, E_T); }
-  }
-  return null;
+function simulate(p0, v0, w0, t0, { maxT = 2.6, orientation } = {}) {
+  return trace(p0, v0, w0, t0, maxT, 0, orientation);
+}
+function landing(p0, v0, w0, bounces) {
+  const tr = trace(p0, v0, w0, 0, 4, bounces);
+  return bounces === 1 ? tr.b1 : tr.b2;
 }
 function spinVec(spin, dir) {
   if (!spin || !spin.rate) return V();
@@ -193,11 +261,13 @@ class Player {
       skinHand: gm || stdMat(0xc99a78, { roughness: 0.55 }), thumb: gm || stdMat(0xffb300, { emissive: 0x332200 }), index: gm || stdMat(0x29b6f6, { emissive: 0x002233 }), sleeve: gm || stdMat(shirt) };
     const R = this.root, cast = !ghost;
     this.body = new THREE.Group(); R.add(this.body);
-    const add = (m, parent = this.body) => { m.castShadow = cast; parent.add(m); return m; };
+    const add = (m, parent = this.body) => { m.castShadow = m.receiveShadow = cast; parent.add(m); return m; };
     const cyl = (r1, r2, m, parent) => add(new THREE.Mesh(new THREE.CylinderGeometry(r2, r1, 1, 16), m), parent);
     const sph = (r, m, parent) => add(new THREE.Mesh(new THREE.SphereGeometry(r, 20, 14), m), parent);
     const lathe = (pts, sz, m) => { const g = new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(p[0], p[1])), 28); g.scale(1, 1, sz); g.computeVertexNormals(); return add(new THREE.Mesh(g, m)); };
     this.chest = lathe([[0.001, -0.03], [0.128, -0.03], [0.14, 0.02], [0.158, 0.1], [0.172, 0.19], [0.176, 0.235], [0.152, 0.275], [0.075, 0.298], [0.05, 0.315], [0.001, 0.315]], 0.62, this.M.shirt);
+    const collar = add(new THREE.Mesh(new THREE.TorusGeometry(0.078, 0.009, 8, 36), this.M.shorts), this.chest);
+    collar.rotation.x = Math.PI / 2; collar.position.y = 0.299;
     this.abdomen = lathe([[0.001, -0.05], [0.15, -0.05], [0.152, -0.02], [0.145, 0.08], [0.139, 0.2], [0.001, 0.2]], 0.76, this.M.shirt);
     this.pelvis = sph(0.13, this.M.shorts); this.pelvis.scale.set(1.42, 0.9, 0.84);
     this.neck = cyl(0.044, 0.04, this.M.skin);
@@ -207,10 +277,13 @@ class Player {
     this.hair = add(new THREE.Mesh(new THREE.SphereGeometry(1, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.52), hairM), this.headG); this.hair.scale.set(0.093, 0.106, 0.104); this.hair.position.set(0, 0.012, 0.008); this.hair.rotation.x = 0.45;
     for (const sx of [-1, 1]) {
       const ear = sph(0.018, this.M.skin, this.headG); ear.position.set(sx * 0.088, -0.005, 0.008); ear.scale.set(0.5, 1, 0.8);
-      const eye = sph(0.0105, darkM, this.headG); eye.position.set(sx * 0.034, 0.014, -0.088);
+      const eye = sph(0.007, darkM, this.headG); eye.position.set(sx * 0.034, 0.012, -0.09);
+      eye.scale.set(1.1, 0.78, 0.64);
       const brow = add(new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.006, 0.008), hairM), this.headG); brow.position.set(sx * 0.034, 0.034, -0.09);
     }
     const nose = sph(0.014, this.M.skin, this.headG); nose.position.set(0, -0.012, -0.099); nose.scale.set(0.8, 1.2, 1);
+    const mouth = sph(0.014, ghost ? gm : stdMat(0x804938), this.headG);
+    mouth.position.set(0, -0.039, -0.091); mouth.scale.set(1.3, 0.16, 0.24);
     this.arm = new THREE.Group(); R.add(this.arm);
     this.uaR = cyl(0.046, 0.039, this.M.skin, this.arm); this.faR = cyl(0.041, 0.027, this.M.skin, this.arm); this.slR = cyl(0.057, 0.051, this.M.sleeve, this.arm);
     this.shRj = sph(0.058, this.M.sleeve, this.arm); this.elRj = sph(0.04, this.M.skin, this.arm); this.wrRj = sph(0.027, this.M.skin, this.arm);
@@ -246,8 +319,20 @@ class Player {
     const blade = add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 0.006, 40), this.M.wood), this.racket); blade.rotation.x = Math.PI / 2; blade.scale.set(0.079, 1, 0.075);
     const red = add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 0.003, 40), this.M.red), this.racket); red.rotation.x = Math.PI / 2; red.scale.set(0.077, 1, 0.073); red.position.z = 0.0045;
     const blk = add(new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 0.003, 40), this.M.black), this.racket); blk.rotation.x = Math.PI / 2; blk.scale.set(0.077, 1, 0.073); blk.position.z = -0.0045;
-    const handle = add(new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.1, 0.024), this.M.wood), this.racket); handle.position.y = -0.125;
-    const flare = add(new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.025, 0.026), this.M.wood), this.racket); flare.position.y = -0.165;
+    // Turned, flared wooden grip with a contrasting central inlay.
+    const profile = [[0.001,-0.178],[0.014,-0.178],[0.016,-0.175],[0.016,-0.168],
+      [0.013,-0.11],[0.014,-0.087],[0.02,-0.072],[0.018,-0.065],[0.001,-0.065]];
+    const handle = add(new THREE.Mesh(new THREE.LatheGeometry(
+      profile.map(([r,y]) => new THREE.Vector2(r,y)), 40), this.M.wood), this.racket);
+    handle.scale.z = 0.82;
+    if (!ghost) {
+      const stripe = stdMat(0x462219);
+      for (const theta of [-0.17, Math.PI - 0.17]) {
+        const inlay = add(new THREE.Mesh(new THREE.LatheGeometry(
+          profile.map(([r,y]) => new THREE.Vector2(r + 0.0002,y)), 6, theta, 0.34), stripe), this.racket);
+        inlay.scale.z = 0.82;
+      }
+    }
     this.hand = new THREE.Group(); this.racket.add(this.hand);
     this.wristObj = new THREE.Object3D(); this.hand.add(this.wristObj);
     this.tips = {};
@@ -366,7 +451,7 @@ class Player {
     this.root.position.copy(this.base).add(P.rootOff || V());
     const { rot, crouch, lean } = P.body;
     const si = P.stepIn || 0;
-    const hips = V(rot * 0.06, 0.965 - crouch * 0.55, lean * 0.1 - si * 0.25);
+    const hips = V(rot * 0.06, 0.965 - crouch * 0.55, lean * 0.1 - si * 0.58);
     const qPel = Qn().setFromAxisAngle(UP, -rot * 0.35);
     const qLow = Qn().setFromAxisAngle(UP, -rot * 0.6).multiply(Qn().setFromAxisAngle(V(1, 0, 0), -lean * 0.5));
     const qt = Qn().setFromAxisAngle(UP, -rot).multiply(Qn().setFromAxisAngle(V(1, 0, 0), -lean)).multiply(Qn().setFromAxisAngle(V(0, 0, 1), -rot * 0.1));
@@ -473,15 +558,6 @@ function pickContact(prev, hitter, timing) {
   }
   return { t: seg[idx].t, p: seg[idx].p.clone() };
 }
-function serveTrace(p0, v0, w0) {
-  const s = { p: p0.clone(), v: v0.clone(), w: w0.clone() }; const dt = 1 / 240; let c = 0, b1 = null, netY = null;
-  for (let i = 0; i < 1500; i++) {
-    const py = s.p.y, pz = s.p.z; stepBall(s, dt);
-    if (Math.sign(pz) !== Math.sign(s.p.z) && netY == null) netY = s.p.y;
-    if (py >= TOP && s.p.y < TOP && s.v.y < 0) { c++; if (c === 1) { b1 = s.p.clone(); s.p.y = TOP; bounce(s, E_T); } else return { b1, b2: s.p.clone(), netY }; }
-  }
-  return { b1, b2: null, netY };
-}
 function serveSolve(ballC, tgt, spin, d1) {
   const own = Math.sign(ballC.z) || 1;
   let dir = V(tgt.x - ballC.x, 0, tgt.z - ballC.z); const dist = dir.length(); dir.normalize();
@@ -492,7 +568,7 @@ function serveSolve(ballC, tgt, spin, d1) {
       let lo = 0.5, hi = 14;
       for (let i = 0; i < 22; i++) { const sp = (lo + hi) / 2; const L = landing(ballC, dir.clone().multiplyScalar(sp).setY(vy), w, 2); const r = L ? V(L.x - ballC.x, 0, L.z - ballC.z).dot(dir) : 1e9; if (r < dist) lo = sp; else hi = sp; }
       const v = dir.clone().multiplyScalar((lo + hi) / 2).setY(vy);
-      const tr = serveTrace(ballC, v, w);
+      const tr = trace(ballC, v, w, 0, 4, 2);
       if (!tr.b1 || !tr.b2 || Math.sign(tr.b1.z) !== own || Math.abs(tr.b1.z) > TBL.halfL || tr.netY == null || tr.netY < TBL.H + TBL.netH + BR + 0.005) continue;
       const score = Math.abs(Math.abs(tr.b1.z) - d1) + Math.max(0, tr.netY - (TBL.H + TBL.netH + 0.12)) * 2;
       if (!best || score < best.score) best = { v, w, score, b2: tr.b2 };
@@ -506,13 +582,25 @@ function serveSolve(ballC, tgt, spin, d1) {
   const w = spinVec(spin, dir); return { v: dir.clone().multiplyScalar(3).setY(1.2), w };
 }
 function computeLaunch(ballC, target, spin, S, sh, outcome) {
-  const speed = sh.speed || S.speed || 5;
+  // A deep defensive return needs more horizontal speed to avoid an
+  // implausible lob or saturation at the launch solver's vertical limit.
+  const range = Math.hypot(target.x - ballC.x, target.z - ballC.z);
+  const speed = sh.speed || Math.max(S.speed || 5, range * 1.65);
   const tgt = target.clone(); const sz = Math.sign(tgt.z) || -1;
   if (outcome === 'net') {
     const dir = V(tgt.x - ballC.x, 0, tgt.z - ballC.z).normalize();
-    const T = Math.abs(ballC.z) / Math.max(0.05, Math.abs(dir.z)) / speed;
-    const vy = (TBL.H + TBL.netH - 0.075 - ballC.y + 0.5 * G * T * T) / T;
-    return { v: dir.clone().multiplyScalar(speed).setY(vy), w: spinVec(spin, dir) };
+    // Aim at the middle of the mesh with drag and spin active. A
+    // ballistic estimate alone can bounce on the hitter's side first.
+    const w = spinVec(spin, dir);
+    const v = dir.multiplyScalar(speed);
+    let lo = -6, hi = 10;
+    for (let i = 0; i < 16; i++) {
+      v.y = (lo + hi) / 2;
+      const flight = trace(ballC, v, w, 0, 2, 1);
+      if ((flight.netY ?? 0) < TOP + TBL.netH / 2) lo = v.y;
+      else hi = v.y;
+    }
+    return { v, w };
   }
   if (outcome === 'long') tgt.z = sz * (TBL.halfL + 0.45);
   if (outcome === 'wide') tgt.x = (Math.sign(tgt.x) || 1) * 1.05;
@@ -584,14 +672,14 @@ function buildDemo(spec, env) {
       if (remL.z < -0.02) { inst.stepIn0 = Math.min(0.42, -remL.z); inst.keys.forEach(k => { k.body.lean += Math.min(0.3, -remL.z * 0.6); }); }
       samples = samples.filter(s => s.t < tc); events = events.filter(e => e.t < tc);
       entry = { inst, start, end: start + inst.dur, rootOff, prevOff, stepIn: inst.stepIn0 || 0 };
-      for (let it = 0; it < 8; it++) {
-        const d = V().subVectors(ballC, measure(entry)); if (d.length() < 0.006) break;
+      for (let it = 0; it < 20; it++) {
+        const d = V().subVectors(ballC, measure(entry)); if (d.length() < 0.002) break;
         const ro = entry.rootOff, nz = ro.z + d.z; let rz = nz;
         if (isL && P.base.z + rz < 1.42) rz = 1.42 - P.base.z; if (!isL && P.base.z + rz > -1.42) rz = -1.42 - P.base.z;
         ro.x += d.x; ro.z = rz;
         const resid = nz - rz;
-        if (Math.abs(resid) > 0.004) { shiftKeys(inst, P.w2lDir(V(0, 0, resid))); entry.stepIn = Math.min(0.42, (entry.stepIn || 0) + Math.abs(resid)); inst.keys.forEach(k => { k.body.lean = Math.min(0.8, k.body.lean + Math.abs(resid) * 0.6); }); }
-        if (Math.abs(d.y) > 0.004) shiftKeys(inst, V(0, d.y, 0));
+        if (Math.abs(resid) > 0.001) { shiftKeys(inst, P.w2lDir(V(0, 0, resid))); entry.stepIn = Math.min(0.42, (entry.stepIn || 0) + Math.abs(resid)); inst.keys.forEach(k => { k.body.lean = Math.min(0.8, k.body.lean + Math.abs(resid) * 0.6); }); }
+        if (Math.abs(d.y) > 0.001) shiftKeys(inst, V(0, d.y, 0));
       }
     }
     tl[sh.by].push(entry);
@@ -602,7 +690,7 @@ function buildDemo(spec, env) {
     const target = zonePoint(sh.to || S.to || 'longMid', recv, lefty);
     const outcome = sh.outcome || 'good';
     const launch = computeLaunch(ballC, target, spin, S, sh, outcome);
-    const seg = simulate(ballC, launch.v, launch.w, tc, { maxT: 2.6 });
+    const seg = simulate(ballC, launch.v, launch.w, tc, { orientation: prev ? sampleBall(prev.samples, tc).q : undefined });
     seg.samples.forEach(s => { s.k = i; s.by = sh.by; });
     samples.push(...seg.samples); events.push(...seg.events.map(e => ({ ...e, k: i })));
     prev = { samples: seg.samples, events: seg.events };
@@ -627,7 +715,7 @@ function sampleBall(samples, t) {
   if (t >= samples[hi].t) return samples[hi];
   while (hi - lo > 1) { const m = (lo + hi) >> 1; if (samples[m].t <= t) lo = m; else hi = m; }
   const a = samples[lo], b = samples[hi], u = (t - a.t) / Math.max(1e-6, b.t - a.t);
-  return { t, p: a.p.clone().lerp(b.p, u), q: a.q.clone().slerp(b.q, u), w: a.w.clone().lerp(b.w, u), hidden: a.hidden, k: a.k };
+  return { t, p: a.p.clone().lerp(b.p, u), q: a.q.clone().slerp(b.q, u), w: a.w.clone(), hidden: a.hidden, k: a.k };
 }
 function spinLabel(w, v) {
   const rps = w.length() / (2 * Math.PI);
@@ -655,10 +743,10 @@ function ballTexture(striped) {
 }
 function netTexture() {
   const c = document.createElement('canvas'); c.width = 128; c.height = 32; const g = c.getContext('2d');
-  g.clearRect(0, 0, 128, 32); g.strokeStyle = 'rgba(20,24,30,0.9)'; g.lineWidth = 1;
+  g.clearRect(0, 0, 128, 32); g.strokeStyle = 'rgba(15,25,38,0.84)'; g.lineWidth = 1;
   for (let x = 0; x <= 128; x += 4) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, 32); g.stroke(); }
   for (let y = 0; y <= 32; y += 4) { g.beginPath(); g.moveTo(0, y); g.lineTo(128, y); g.stroke(); }
-  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(14, 1); return t;
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(4.5, 1.5); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 
 // ---------- stage ----------
@@ -668,17 +756,32 @@ class Stage {
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true });
     r.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFSoftShadowMap;
     r.outputColorSpace = THREE.SRGBColorSpace; el.prepend(r.domElement);
-    const sc = this.scene = new THREE.Scene(); sc.background = new THREE.Color(0x0f141b); sc.fog = new THREE.Fog(0x0f141b, 9, 22);
+    const sc = this.scene = new THREE.Scene(); sc.background = new THREE.Color(0x101c30); sc.fog = new THREE.Fog(0x101c30, 6, 16);
     this.camera = new THREE.PerspectiveCamera(45, 1, 0.01, 60); this.camera.position.set(0.9, 2.1, 4.3);
     const c = this.controls = new OrbitControls(this.camera, r.domElement);
     c.enableDamping = true; c.dampingFactor = 0.12; c.minDistance = 0.12; c.maxDistance = 14; c.target.set(0, 0.85, 0.2); c.autoRotateSpeed = 1.6;
     c.addEventListener('start', () => { this.userOrbit = true; });
-    sc.add(new THREE.HemisphereLight(0xdfe8ff, 0x1a1d24, 1.0));
-    const d = new THREE.DirectionalLight(0xffffff, 1.7); d.position.set(2.5, 6, 3); d.castShadow = true;
-    d.shadow.mapSize.set(1024, 1024); Object.assign(d.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4, near: 0.5, far: 15 }); d.shadow.bias = -0.0004; sc.add(d);
-    const fill = new THREE.DirectionalLight(0x9fb8ff, 0.5); fill.position.set(-3, 3, -2); sc.add(fill);
+    sc.add(new THREE.HemisphereLight(0xf1f6ff, 0x948988, 1.25));
+    const d = new THREE.DirectionalLight(0xfff6e7, 2.05); d.position.set(2.5, 6, 3); d.castShadow = true;
+    d.shadow.mapSize.set(1024, 1024); Object.assign(d.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4, near: 0.5, far: 15 }); d.shadow.normalBias = 0.002; d.shadow.bias = -0.00015; sc.add(d);
+    const fill = new THREE.DirectionalLight(0xbad6ff, 1.05); fill.position.set(-3, 3, -2); sc.add(fill);
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(40, 40), stdMat(0x18202b, { roughness: 0.95 })); floor.rotation.x = -Math.PI / 2; floor.receiveShadow = true; sc.add(floor);
-    const court = new THREE.Mesh(new THREE.PlaneGeometry(7, 12), stdMat(0x5a2a2e, { roughness: 0.9 })); court.rotation.x = -Math.PI / 2; court.position.y = 0.002; court.receiveShadow = true; sc.add(court);
+    const court = new THREE.Mesh(new THREE.PlaneGeometry(7, 12), stdMat(0x823341, { roughness: 0.9 })); court.rotation.x = -Math.PI / 2; court.position.y = 0.002; court.receiveShadow = true; sc.add(court);
+    // Single-sided fabric surrounds stay out of the way of orbit cameras.
+    const surround = stdMat(0x183962);
+    const panel = new THREE.PlaneGeometry(1.97, 0.74);
+    for (const sign of [-1, 1]) {
+      for (let i = -2; i <= 2; i++) {
+        const wall = new THREE.Mesh(panel, surround);
+        wall.position.set(sign * 3.49, 0.37, i * 2);
+        wall.rotation.y = -sign * Math.PI / 2; sc.add(wall);
+      }
+      for (let i = -1; i <= 1; i++) {
+        const wall = new THREE.Mesh(panel, surround);
+        wall.position.set(i * 2, 0.37, sign * 5.98);
+        wall.rotation.y = sign > 0 ? Math.PI : 0; sc.add(wall);
+      }
+    }
     this.buildTable();
     this.L = new Player(sc, { shirt: 0x2f81f7 }); this.O = new Player(sc, { shirt: 0xd1495b }); this.Gh = new Player(sc, { ghost: true });
     this.Gh.root.visible = false;
@@ -688,8 +791,8 @@ class Stage {
       new GLTFLoader().parse(bin, '', gltf => { HAND_ASSET = gltf; for (const P of [this.L, this.O]) { const id = P.gripId; P.gripId = null; P.setGrip(id || 'shakeNeutral', false); P.buildFreeHand(); } if (this.demo) this.apply(this.t); }, err => console.warn('hand model', err));
     } catch (err) { console.warn('hand model', err); }
     this.texStripe = ballTexture(true); this.texPlain = ballTexture(false);
-    this.ballMat = new THREE.MeshStandardMaterial({ map: this.texStripe, roughness: 0.45 });
-    this.ball = new THREE.Mesh(new THREE.SphereGeometry(BR * 1.15, 24, 16), this.ballMat); this.ball.castShadow = true; sc.add(this.ball);
+    this.ballMat = new THREE.MeshStandardMaterial({ map: this.texStripe, roughness: 0.64, emissive: 0x5b2903 });
+    this.ball = new THREE.Mesh(new THREE.SphereGeometry(BR, 40, 28), this.ballMat); this.ball.castShadow = true; sc.add(this.ball);
     this.arrow = new THREE.ArrowHelper(V(0, 1, 0), V(), 0.1, 0xffe066, 0.03, 0.02); sc.add(this.arrow);
     this.over = new THREE.Group(); sc.add(this.over);
     this.prot = this.makeProtractor(); sc.add(this.prot.g);
@@ -703,16 +806,42 @@ class Stage {
   }
   buildTable() {
     const g = new THREE.Group(), sc = this.scene;
-    const top = new THREE.Mesh(new THREE.BoxGeometry(1.525, 0.03, 2.74), stdMat(0x1f4f9a, { roughness: 0.5 })); top.position.y = TBL.H - 0.015; top.castShadow = top.receiveShadow = true; g.add(top);
+    const top = new THREE.Mesh(new THREE.BoxGeometry(1.525, 0.03, 2.74), stdMat(0x13548b, { roughness: 0.73 })); top.position.y = TBL.H - 0.015; top.castShadow = top.receiveShadow = true; g.add(top);
     const wm = stdMat(0xf2f2f2, { roughness: 0.5 });
     const line = (w, l, x, z) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, 0.002, l), wm); m.position.set(x, TBL.H + 0.0005, z); m.receiveShadow = true; g.add(m); };
     line(1.525, 0.02, 0, 1.36); line(1.525, 0.02, 0, -1.36); line(0.02, 2.74, 0.7525, 0); line(0.02, 2.74, -0.7525, 0); line(0.003, 2.74, 0, 0);
-    const lm = stdMat(0x22262e);
-    for (const x of [-0.6, 0.6]) for (const z of [-1.1, 1.1]) { const l = new THREE.Mesh(new THREE.BoxGeometry(0.05, TBL.H - 0.03, 0.05), lm); l.position.set(x, (TBL.H - 0.03) / 2, z); l.castShadow = true; g.add(l); }
-    const net = new THREE.Mesh(new THREE.PlaneGeometry(1.83, TBL.netH), new THREE.MeshBasicMaterial({ map: netTexture(), transparent: true, side: THREE.DoubleSide, depthWrite: false }));
-    net.position.set(0, TBL.H + TBL.netH / 2, 0); net.rotation.y = Math.PI / 2; net.rotation.set(0, 0, 0); g.add(net);
-    const band = new THREE.Mesh(new THREE.BoxGeometry(1.83, 0.015, 0.004), wm); band.position.set(0, TBL.H + TBL.netH - 0.0075, 0); g.add(band);
-    for (const x of [-0.915, 0.915]) { const p = new THREE.Mesh(new THREE.BoxGeometry(0.02, TBL.netH + 0.02, 0.03), lm); p.position.set(x, TBL.H + TBL.netH / 2, 0); g.add(p); }
+    const frame = stdMat(0x23354b, { metalness: 0.32, roughness: 0.4 });
+    const steel = stdMat(0x91a4b4, { metalness: 0.48 });
+    const rubber = stdMat(0x161b24);
+    const unit = new THREE.BoxGeometry();
+    const bar = (mat, x, y, z, w, h, depth) => {
+      const part = new THREE.Mesh(unit, mat);
+      part.scale.set(w, h, depth); part.position.set(x, y, z);
+      part.castShadow = part.receiveShadow = true;
+      g.add(part);
+      return part;
+    };
+    for (const sign of [-1, 1]) {
+      bar(frame, sign * 0.73, 0.697, 0, 0.035, 0.066, 2.68);
+      bar(frame, 0, 0.697, sign * 1.32, 1.43, 0.066, 0.035);
+      bar(steel, 0, 0.68, sign * 1.339, 1.42, 0.004, 0.002);
+      bar(frame, 0, 0.23, sign * 1.03, 1.2, 0.04, 0.04);
+      bar(frame, sign * 0.6, 0.26, 0, 0.035, 0.04, 2.06);
+      for (const end of [-1, 1]) {
+        const x = sign * 0.6, z = end * 1.03;
+        bar(frame, x, 0.39, z, 0.055, 0.68, 0.055);
+        bar(steel, x, 0.05, z, 0.036, 0.096, 0.036);
+        bar(rubber, x, 0.018, z, 0.075, 0.032, 0.075);
+        bar(steel, x, 0.49, z - end * 0.21, 0.019, 0.61, 0.019).rotation.x = -end * Math.PI / 4;
+      }
+      bar(frame, sign * NET_HALF, TBL.H + 0.06, 0, 0.018, 0.19, 0.026);
+      bar(frame, sign * 0.82, TBL.H - 0.02, 0, 0.19, 0.024, 0.04);
+      bar(steel, sign * 0.752, TBL.H - 0.025, 0, 0.028, 0.063, 0.05);
+    }
+    const net = new THREE.Mesh(new THREE.PlaneGeometry(2 * NET_HALF, TBL.netH),
+      new THREE.MeshBasicMaterial({ map: netTexture(), transparent: true, side: THREE.DoubleSide, depthWrite: false }));
+    net.position.y = TBL.H + TBL.netH / 2; g.add(net);
+    bar(wm, 0, TBL.H + TBL.netH - 0.0075, 0, 2 * NET_HALF, 0.015, 0.004);
     sc.add(g);
   }
   makeProtractor() {
@@ -782,6 +911,10 @@ class Stage {
     this.hooks.onLoad?.(this.demo);
   }
   buildOverlays() {
+    this.over.traverse(obj => {
+      obj.geometry?.dispose();
+      obj.material?.dispose();
+    });
     this.over.clear();
     const D = this.demo;
     // ball path
@@ -838,7 +971,17 @@ class Stage {
     const lefty = this.lefty, sx = lefty ? -1 : 1, L = this.L;
     let pos, tgt, track = null;
     switch (name) {
-      case 'side': pos = V(3.4 * sx, 1.35, 1.25); tgt = V(0, 0.9, 1.0); break;
+      case 'side': {
+        // Frame the learner's footwork as well as the bounce, even for chops.
+        const entries = this.demo?.tl.learner || [];
+        const depth = Math.max(BASE_Z, ...entries.map(e => BASE_Z + e.rootOff.z));
+        const x = entries.find(e => e.inst === this.demo.mainInst)?.rootOff.x || 0;
+        const halfWidth = Math.tan(this.camera.fov * D2R / 2) * this.camera.aspect;
+        const distance = Math.max(3.3, (depth / 2 + 0.76) / halfWidth + 0.48);
+        tgt = V(x / 2, 0.88, depth / 2 + 0.13);
+        pos = V(x / 2 + distance * sx, 1.68, tgt.z + 0.58);
+        break;
+      }
       case 'overhead': pos = V(0, 4.8, 0.9); tgt = V(0, 0.76, 0.05); break;
       case 'opponent': pos = V(-0.3, 1.65, -3.7); tgt = V(0, 0.85, 1.0); break;
       case 'eyes': { const h = L.world('head'); pos = h.clone().add(V(0, 0.05, -0.02)); tgt = V(0, 0.82, -0.9); track = 'eyes'; break; }
@@ -929,7 +1072,8 @@ class Stage {
     // keep labels on screen and apart: flip to the left near the right edge, then spread vertically
     shown.sort((a, b) => a.y - b.y); const placed = [];
     for (const c of shown) {
-      const x0 = clamp(c.x + 6, 4, Math.max(4, W - c.w - 6));
+      const left = c.x + c.w + 16 > W && c.x > c.w + 12;
+      const x0 = clamp(left ? c.x - c.w - 14 : c.x + 6, 4, Math.max(4, W - c.w - 6));
       let ty = Math.max(44, c.y - 26);
       for (const p of placed) if (x0 < p.x1 + 4 && x0 + c.w > p.x0 - 4 && ty < p.y + 24 && ty > p.y - 24) ty = p.y + 24;
       placed.push({ x0, x1: x0 + c.w, y: ty });
