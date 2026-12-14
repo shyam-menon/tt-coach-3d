@@ -20,6 +20,27 @@ const assert = require('node:assert/strict');
         const { stage, openLesson, LESSONS } = window.__tt;
         const issues = [], distances = [];
         let contacts = 0, maxGap = 0;
+        // Reproduce the grip comparison with penhold selected. Measure
+        // the rendered thumb pad, not just the position of its label.
+        const selector = document.querySelector('#gripSel');
+        const savedGrip = selector.value;
+        openLesson('grip-variations');
+        selector.value = 'pen';
+        selector.dispatchEvent(new Event('change'));
+        stage.apply(0);
+        const player = stage.L;
+        if (player.gripId !== 'penhold') issues.push('penhold selection failed');
+        const skin = player.hand.children.find(child => child.isMesh).geometry.attributes.position;
+        let pad = Infinity;
+        for (let i = 0; i < skin.count; i++) {
+          const x = skin.getX(i), y = skin.getY(i), z = skin.getZ(i);
+          // Exclude the handle and the opposite side of the blade.
+          if (x < -0.01 && y > -0.065 && z > 0 && (x / 0.077) ** 2 + (y / 0.073) ** 2 < 1)
+            pad = Math.min(pad, z);
+        }
+        if (!(Math.abs(pad - 0.006) < 0.0015)) issues.push('thumb pad height ' + pad);
+        selector.value = savedGrip;
+        selector.dispatchEvent(new Event('change'));
         for (const lesson of LESSONS) {
           openLesson(lesson.id);
           for (let i = -1; i < lesson.items.length; i++) {

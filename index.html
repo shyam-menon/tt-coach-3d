@@ -389,14 +389,14 @@ const GRIPS = {
     thumb: [[0.068, -0.105, 0.019], [0.037, -0.099, 0.026], [0.007, -0.091, 0.022], [0.002, -0.068, 0.0165]],
     index: [[0.036, -0.088, -0.03], [0.01, -0.075, -0.0165], [-0.018, -0.058, -0.0142], [-0.04, -0.036, -0.0135]] },
     ...SHAKE_BASE, rotY: 0 },
-  penhold: { name: 'Penhold', rotY: 0, wrist: [-0.005, -0.235, 0.02], fore: [-0.15, -0.99, 0.0], f: {
-    thumb: [[0.035, -0.17, 0.025], [0.034, -0.128, 0.026], [0.024, -0.098, 0.019], [0.01, -0.08, 0.0135]],
-    index: [[-0.03, -0.155, 0.028], [-0.036, -0.12, 0.024], [-0.026, -0.093, 0.017], [-0.01, -0.08, 0.0135]],
-    middle: [[-0.032, -0.165, -0.012], [-0.04, -0.13, -0.03], [-0.03, -0.103, -0.021], [-0.016, -0.09, -0.0135]],
-    ring: [[-0.022, -0.17, -0.018], [-0.02, -0.135, -0.033], [-0.008, -0.108, -0.023], [0.0, -0.095, -0.0135]],
-    pinky: [[-0.01, -0.175, -0.018], [-0.003, -0.145, -0.03], [0.008, -0.123, -0.022], [0.013, -0.112, -0.0135]] },
-    palm: [[-0.03, -0.155, 0.028], [0.035, -0.17, 0.025], [-0.032, -0.165, -0.012], [-0.022, -0.17, -0.018], [-0.01, -0.175, -0.018],
-      [0.02, -0.2, 0.03], [-0.03, -0.205, 0.0], [0.01, -0.235, 0.025], [-0.02, -0.235, -0.005], [0.03, -0.215, -0.01], [0.0, -0.18, 0.04]] },
+  // Penhold uses the web between thumb and index to cradle the handle.
+  // Keep the right palm on +X, with the three supporting fingers on -Z.
+  penhold: { name: 'Penhold', rotY: 0, wrist: [0.05, -0.193, 0.004], fore: [0.15, -0.99, 0], f: {
+    thumb: [[0.018, -0.16, 0.027], [-0.007, -0.121, 0.025], [-0.023, -0.076, 0.016], [-0.02, -0.055, 0.013]],
+    index: [[0.041, -0.102, 0.021], [0.024, -0.068, 0.022], [0.004, -0.074, 0.02], [-0.002, -0.095, 0.018]],
+    middle: [[0.041, -0.105, -0.004], [0.025, -0.067, -0.022], [0.003, -0.053, -0.019], [-0.014, -0.052, -0.011]],
+    ring: [[0.04, -0.114, -0.023], [0.015, -0.085, -0.033], [-0.007, -0.077, -0.025], [-0.018, -0.068, -0.01]],
+    pinky: [[0.036, -0.13, -0.039], [0.009, -0.111, -0.04], [-0.009, -0.1, -0.031], [-0.014, -0.092, -0.012]] } },
 };
 
 const CAMERAS = { grip: 'Grip close-up', racketFace: 'Racket face', eyes: "Player's eyes", side: 'Side', overhead: 'Overhead', opponent: "Opponent's view", behind: 'Behind' };
@@ -1294,7 +1294,19 @@ class Player {
       const T = g.f[f].map(toModel);
       if (f !== 'thumb') { const mc = `${f}-finger-metacarpal`; place(mc, rest[mc].p, turn(rest[mc].p, rest[names[0]].p, rest[mc].p, T[0], rest[mc].q)); }
       let q = null;
-      for (let i = 0; i < 3; i++) { q = turn(rest[names[i]].p, rest[names[i + 1]].p, T[i], T[i + 1], rest[names[i]].q); place(names[i], T[i], q); }
+      const rotation = Qn();
+      for (let i = 0; i < 3; i++) {
+        const joint = rest[names[i]];
+        if (this.gripId === 'penhold') {
+          // Carry twist through the curled joints instead of independently
+          // rotating each phalanx from an outstretched rest pose.
+          const axis = rest[names[i + 1]].p.clone().sub(joint.p).normalize().applyQuaternion(rotation);
+          const target = T[i + 1].clone().sub(T[i]).normalize();
+          rotation.premultiply(Qn().setFromUnitVectors(axis, target));
+          q = rotation.clone().multiply(joint.q);
+        } else q = turn(joint.p, rest[names[i + 1]].p, T[i], T[i + 1], joint.q);
+        place(names[i], T[i], q);
+      }
       place(names[3], T[3], q);
     }
     model.updateMatrixWorld(true);
