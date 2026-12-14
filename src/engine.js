@@ -508,7 +508,19 @@ class Player {
       const T = g.f[f].map(toModel);
       if (f !== 'thumb') { const mc = `${f}-finger-metacarpal`; place(mc, rest[mc].p, turn(rest[mc].p, rest[names[0]].p, rest[mc].p, T[0], rest[mc].q)); }
       let q = null;
-      for (let i = 0; i < 3; i++) { q = turn(rest[names[i]].p, rest[names[i + 1]].p, T[i], T[i + 1], rest[names[i]].q); place(names[i], T[i], q); }
+      const rotation = Qn();
+      for (let i = 0; i < 3; i++) {
+        const joint = rest[names[i]];
+        if (this.gripId === 'penhold') {
+          // Carry twist through the curled joints instead of independently
+          // rotating each phalanx from an outstretched rest pose.
+          const axis = rest[names[i + 1]].p.clone().sub(joint.p).normalize().applyQuaternion(rotation);
+          const target = T[i + 1].clone().sub(T[i]).normalize();
+          rotation.premultiply(Qn().setFromUnitVectors(axis, target));
+          q = rotation.clone().multiply(joint.q);
+        } else q = turn(joint.p, rest[names[i + 1]].p, T[i], T[i + 1], joint.q);
+        place(names[i], T[i], q);
+      }
       place(names[3], T[3], q);
     }
     model.updateMatrixWorld(true);
